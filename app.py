@@ -1,631 +1,223 @@
-# app.py
-import streamlit as st
-from datetime import datetime, date as date_cls
-import firebase_admin
-from firebase_admin import credentials, firestore
-import uuid
+import logging
+from datetime import datetime
 import pandas as pd
-import io
+import psycopg
+import streamlit as st
 from streamlit_calendar import calendar
-import requests  # Firebase Auth (REST)
+from settings import EQUIPMENT_LIST, INCUCYTE_SLOTS, SLOTS, lab_today, parse_time, normalize_email
+from database import init_db, get_user, available_slots, add_booking, list_bookings, delete_booking
+from accounts import authenticate, request_code, redeem_code, email_enabled
 
-# =============================
-# Firebase init (robust, PEM-safe)
-# =============================
-def init_firebase():
-    if firebase_admin._apps:
-        return firestore.client()
+st.set_page_config(page_title='Kairovix – Lab Scheduler', layout='centered')
+st.title('🔬 Kairovix: Smart Lab Equipment Scheduler')
+st.markdown('Book time slots for lab equipment in real time.')
+log = logging.getLogger(__name__)
 
-    try:
-        fb = dict(st.secrets["firebase"])
-    except Exception:
-        st.error("❌ Missing [firebase] section in secrets. Add your service account JSON + apiKey.")
-        st.stop()
+@st.cache_resource
+def prepare():
+    init_db()
+    return True
 
-    # normalize private key
-    if "private_key" in fb and isinstance(fb["private_key"], str):
-        fb["private_key"] = fb["private_key"].replace("\\n", "\n").strip()
+try:
+    prepare()
+except Exception:
+    log.exception('Database initialization failed')
+    st.error('Database unavailable. Please contact the administrator.')
+    st.stop()
 
-    fb["type"] = "service_account"
-
-    pk = fb.get("private_key", "")
-    if not (pk.startswith("-----BEGIN PRIVATE KEY-----") and pk.endswith("-----END PRIVATE KEY-----")):
-        st.error("❌ Service account private_key looks malformed. Ensure BEGIN/END lines are correct.")
-        st.stop()
-
-    try:
-        cred = credentials.Certificate(fb)
-        firebase_admin.initialize_app(cred)
-        return firestore.client()
-    except Exception as e:
-        st.error(f"❌ Firebase initialization failed: {e}")
-        st.stop()
-
-db = init_firebase()
-
-# Optional: warn if apiKey for email/password login is missing
-FIREBASE_WEB_API_KEY = st.secrets["firebase"].get("apiKey", "")
-if not FIREBASE_WEB_API_KEY:
-    st.warning("⚠️ Firebase Web apiKey not found in secrets. Email/password login & signup will fail until you add it.")
-
-# =============================
-# App configuration
-# =============================
-st.set_page_config(page_title="Kairovix – Lab Scheduler", layout="centered")
-st.title("🔬 Kairovix: Smart Lab Equipment Scheduler")
-st.markdown("Book time slots for lab equipment in real time.")
-
-# Admin + lab settings
-ADMIN_EMAIL = "ogunbowaleadeola@gmail.com"
-
-# Known single-email → lab name
-KNOWN_LABS = {
-    "adelaogala.lab@gmail.com": "Adelaiye-Ogala Lab",
-}
-
-# Domain → default lab assignment (multi-lab support)
-DOMAIN_TO_LAB = {
-    "@buffalo.edu": "Adelaiye-Ogala Lab",
-    # add more domains → labs as needed, e.g. "@mylab.org": "My Lab"
-}
-
-# Session state
-if "user_email" not in st.session_state:
+if 'user_email' not in st.session_state:
     st.session_state.user_email = None
-    st.session_state.lab_name = None
 
-# =============================
-# Helpers
-# =============================
-def safe_rerun():
-    try:
-        st.rerun()
-    except Exception:
+try:
+    user = get_user(st.session_state.user_email) if st.session_state.user_email else None
+except Exception:
+    log.exception('Account lookup failed'); st.error('Database unavailable.'); st.stop()
+if user and (user['disabled'] or not user['active'] or user['session_version'] != st.session_state.get('session_version')):
+    user = None
+if not user:
+    st.session_state.user_email = None
+
+if user:
+    st.success(f"Logged in as {user['email']} ({user['lab']})")
+    with st.expander('Profile / Lab'):
+        st.write(f"Your Lab: **{user['lab']}**")
+        st.caption('Contact your administrator to correct your lab assignment.')
+    if st.button('Logout'):
+        st.session_state.clear(); st.rerun()
+else:
+    st.warning('Log in or activate your account to book equipment.')
+    login_email = st.text_input('Email')
+    login_password = st.text_input('Password', type='password')
+    if st.button('Sign In'):
         try:
-            st.experimental_rerun()
+            email = normalize_email(login_email)
+            version = authenticate(email, login_password)
+            if version:
+                st.session_state.user_email = email
+                st.session_state.session_version = version
+                st.rerun()
+            else:
+                st.error('Invalid credentials, inactive account or too many attempts.')
+        except ValueError as e:
+            st.error(str(e))
         except Exception:
-            pass
-
-def _parse_datetime_12h(date_obj, time_txt):
-    try:
-        return datetime.strptime(
-            f"{date_obj.strftime('%Y-%m-%d')} {time_txt.strip()}",
-            "%Y-%m-%d %I:%M %p"
-        )
-    except Exception:
-        return None
-
-def _infer_lab_from_email(email: str) -> str:
-    if email in KNOWN_LABS:
-        return KNOWN_LABS[email]
-    for dom, lab in DOMAIN_TO_LAB.items():
-        if email.lower().endswith(dom):
-            return lab
-    return "Unassigned"
-
-# ----- Firebase Auth (REST) -----
-def firebase_login(email: str, password: str):
-    api_key = st.secrets["firebase"].get("apiKey")
-    if not api_key:
-        return {"error": {"message": "MISSING_API_KEY"}}
-    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={api_key}"
-    payload = {"email": email, "password": password, "returnSecureToken": True}
-    try:
-        resp = requests.post(url, json=payload, timeout=20)
-        return resp.json()
-    except Exception as e:
-        return {"error": {"message": f"NETWORK_ERROR: {e}"}}
-
-def firebase_signup(email: str, password: str):
-    api_key = st.secrets["firebase"].get("apiKey")
-    if not api_key:
-        return {"error": {"message": "MISSING_API_KEY"}}
-    url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={api_key}"
-    payload = {"email": email, "password": password, "returnSecureToken": True}
-    try:
-        resp = requests.post(url, json=payload, timeout=20)
-        return resp.json()
-    except Exception as e:
-        return {"error": {"message": f"NETWORK_ERROR: {e}"}}
-
-def send_password_reset(email: str):
-    api_key = st.secrets["firebase"].get("apiKey")
-    if not api_key:
-        return {"error": {"message": "MISSING_API_KEY"}}
-    url = f"https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key={api_key}"
-    payload = {"requestType": "PASSWORD_RESET", "email": email}
-    try:
-        resp = requests.post(url, json=payload, timeout=20)
-        return resp.json()
-    except Exception as e:
-        return {"error": {"message": f"NETWORK_ERROR: {e}"}}
-
-# =============================
-# Equipment & slots
-# =============================
-EQUIPMENT_LIST = [
-    "IncuCyte", "Fume Hood", "Flow Cytometer",
-    "Centrifuge", "Nanodrop", "Qubit 4", "QuantStudio 3",
-    "Genesis SC", "Biorad ChemiDoc", "C1000 Touch"
-]
-
-# IncuCyte tray slots (grid)
-INCUCYTE_SLOTS = [
-    ["Top Left", "Top Right"],
-    ["Middle Left", "Middle Right"],
-    ["Bottom Left", "Bottom Right"]
-]
-INCUCYTE_SLOTS_FLAT = [s for row in INCUCYTE_SLOTS for s in row]
-
-# Fume Hood slots
-FUME_HOOD_SLOTS = ["Fume Hood 1", "Fume Hood 2"]
-
-# Which equipment uses slot logic
-SLOT_EQUIPMENT = {"IncuCyte", "Fume Hood"}
-
-# =============================
-# Auth UI
-# =============================
-if st.session_state.user_email:
-    st.success(f"Logged in as {st.session_state.user_email} ({st.session_state.lab_name})")
-    # Let users adjust their lab (in case of "Unassigned" or multi-lab membership)
-    with st.expander("Profile / Lab"):
-        current_lab = st.session_state.lab_name or "Unassigned"
-        new_lab = st.text_input("Your Lab Name", value=current_lab, help="Set or correct your lab name.")
-        if st.button("Save Lab"):
-            st.session_state.lab_name = new_lab.strip() or "Unassigned"
-            st.success("Saved.")
-    if st.button("Logout"):
-        st.session_state.user_email = None
-        st.session_state.lab_name = None
-        safe_rerun()
-else:
-    st.warning("Log in or sign up to book equipment.")
-    login_email = st.text_input("Email")
-    login_password = st.text_input("Password", type="password")
-
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        if st.button("Sign In"):
-            if login_email and login_password:
-                result = firebase_login(login_email, login_password)
-                if "idToken" in result:
-                    # Allow: known emails, admin, or anyone with a domain we map (e.g., @buffalo.edu)
-                    inferred_lab = _infer_lab_from_email(login_email)
-                    st.session_state.user_email = login_email
-                    st.session_state.lab_name = KNOWN_LABS.get(login_email, inferred_lab)
-                    safe_rerun()
-                else:
-                    st.error(f"❌ Login failed: {result.get('error', {}).get('message', 'Unknown error')}")
-            else:
-                st.error("Please enter both email and password.")
-    with c2:
-        if st.button("Forgot Password"):
-            if login_email:
-                reset = send_password_reset(login_email)
-                if "error" in reset:
-                    st.error(f"❌ {reset['error']['message']}")
-                else:
-                    st.success(f"📧 Password reset email sent to **{login_email}**")
-            else:
-                st.warning("Enter your email above to reset password.")
-    with c3:
-        if st.button("Create Account"):
-            if login_email and login_password:
-                result = firebase_signup(login_email, login_password)
-                if "idToken" in result:
-                    inferred_lab = _infer_lab_from_email(login_email)
-                    st.session_state.user_email = login_email
-                    st.session_state.lab_name = KNOWN_LABS.get(login_email, inferred_lab)
-                    st.success("🎉 Account created & logged in.")
-                    safe_rerun()
-                else:
-                    st.error(f"❌ Signup failed: {result.get('error', {}).get('message', 'Unknown error')}")
-            else:
-                st.error("Enter email + password to sign up.")
-
-# =============================
-# Collapsible sections
-# =============================
-if st.session_state.user_email:
-    # -------- Booking --------
-    with st.expander("📅 Book Equipment", expanded=True):
-        with st.form("booking_form"):
-            name = st.text_input("Your Name")
-            # Ensure we have a lab for the booking
-            lab_for_booking = st.text_input("Your Lab", value=st.session_state.lab_name or "", help="Required for multi-lab usage.")
-            equipment = st.selectbox("Select Equipment", EQUIPMENT_LIST)
-
-            start_date = st.date_input("Start Date", value=date_cls.today())
-            start_time_str = st.text_input("Start Time (12hr)", placeholder="e.g. 09:00 AM")
-            end_date = st.date_input("End Date", value=date_cls.today())
-            end_time_str = st.text_input("End Time (12hr)", placeholder="e.g. 02:30 PM")
-
-            slot = None
-            booked_slots = set()
-            available_slots = []
-
-            # --- IncuCyte (slotted) ---
-            if equipment == "IncuCyte":
-                st.markdown("**IncuCyte Tray — availability**")
-                req_start = _parse_datetime_12h(start_date, start_time_str)
-                req_end = _parse_datetime_12h(end_date, end_time_str)
-
-                if req_start and req_end and req_start < req_end:
-                    same_eq_q = db.collection("bookings").where("equipment", "==", "IncuCyte").stream()
-                    per_slot_bookings = {s: [] for s in INCUCYTE_SLOTS_FLAT}
-                    for doc in same_eq_q:
-                        d = doc.to_dict()
-                        s = d.get("slot")
-                        try:
-                            b_start = _parse_datetime_12h(datetime.strptime(d.get("start_date"), "%Y-%m-%d"), d.get("start_time"))
-                            b_end = _parse_datetime_12h(datetime.strptime(d.get("end_date"), "%Y-%m-%d"), d.get("end_time"))
-                        except Exception:
-                            continue
-                        if s and b_start and b_end:
-                            per_slot_bookings[s].append((b_start, b_end))
-
-                    for s in INCUCYTE_SLOTS_FLAT:
-                        overlaps = any(not (req_end <= b_start or req_start >= b_end) for (b_start, b_end) in per_slot_bookings.get(s, []))
-                        if overlaps:
-                            booked_slots.add(s)
-                    available_slots = [s for s in INCUCYTE_SLOTS_FLAT if s not in booked_slots]
-                else:
-                    st.info("Enter valid start & end date/time to see slot availability.")
-
-                # grid view
-                for row in INCUCYTE_SLOTS:
-                    c1, c2 = st.columns(2)
-                    for idx, s in enumerate(row):
-                        tag = "🔒 Booked" if s in booked_slots else "🟢 Available"
-                        (c1 if idx == 0 else c2).markdown(f"**{s}** — {tag}")
-
-                slot = st.radio(
-                    "Choose an available slot",
-                    options=(available_slots if available_slots else ["No slots available"]),
-                    index=None,
-                    key="incu_slot_choice",
-                )
-
-            # --- Fume Hood (slotted) ---
-            elif equipment == "Fume Hood":
-                st.markdown("**Fume Hood — choose a hood**")
-                req_start = _parse_datetime_12h(start_date, start_time_str)
-                req_end = _parse_datetime_12h(end_date, end_time_str)
-
-                booked_slots = set()
-                available_slots = FUME_HOOD_SLOTS[:]
-
-                if req_start and req_end and req_start < req_end:
+            log.exception('Login failed'); st.error('Unable to sign in. Please try again.')
+    with st.expander('Create Account / Forgot Password / Activate', expanded=False):
+        if email_enabled():
+            col1, col2 = st.columns(2)
+            for col, label, signup in [(col1,'Create Account',True),(col2,'Forgot Password',False)]:
+                if col.button(label):
                     try:
-                        same_eq_q = db.collection("bookings").where("equipment", "==", "Fume Hood").stream()
-                        per_slot_bookings = {s: [] for s in FUME_HOOD_SLOTS}
-                        for doc in same_eq_q:
-                            d = doc.to_dict()
-                            s = d.get("slot")
-                            if not s or s not in per_slot_bookings:
-                                continue
-                            try:
-                                b_start = _parse_datetime_12h(datetime.strptime(d.get("start_date"), "%Y-%m-%d"), d.get("start_time"))
-                                b_end = _parse_datetime_12h(datetime.strptime(d.get("end_date"), "%Y-%m-%d"), d.get("end_time"))
-                            except Exception:
-                                continue
-                            if b_start and b_end:
-                                per_slot_bookings[s].append((b_start, b_end))
-
-                        for s in FUME_HOOD_SLOTS:
-                            overlaps = any(not (req_end <= b_start or req_start >= b_end) for (b_start, b_end) in per_slot_bookings.get(s, []))
-                            if overlaps:
-                                booked_slots.add(s)
-                        available_slots = [s for s in FUME_HOOD_SLOTS if s not in booked_slots]
-                    except Exception as e:
-                        st.warning(f"Could not load Fume Hood availability: {e}")
-                else:
-                    st.info("Enter valid start & end date/time to see hood availability.")
-
-                cols = st.columns(2)
-                cols[0].markdown(f"**Fume Hood 1** — {'🔒 Booked' if 'Fume Hood 1' in booked_slots else '🟢 Available'}")
-                cols[1].markdown(f"**Fume Hood 2** — {'🔒 Booked' if 'Fume Hood 2' in booked_slots else '🟢 Available'}")
-
-                slot = st.radio(
-                    "Choose a hood",
-                    options=(available_slots if available_slots else ["No hoods available"]),
-                    index=None,
-                    key="fume_hood_choice",
-                )
-
-            # Non-slotted equipment: nothing extra
-
-            submitted = st.form_submit_button("✅ Submit Booking")
-            if submitted:
-                s_dt = _parse_datetime_12h(start_date, start_time_str)
-                e_dt = _parse_datetime_12h(end_date, end_time_str)
-
-                if not name or not lab_for_booking.strip():
-                    st.error("❌ Name and Lab are required.")
-                    st.stop()
-                if not s_dt or not e_dt or s_dt >= e_dt:
-                    st.error("❌ Please enter valid start/end times.")
-                    st.stop()
-
-                if equipment in SLOT_EQUIPMENT:
-                    none_label = "No slots available" if equipment == "IncuCyte" else "No hoods available"
-                    if not slot or slot == none_label:
-                        st.warning(f"Please select a slot for {equipment}.")
-                        st.stop()
-
-                # Double-booking check (respect slot for slotted equipment)
-                q = db.collection("bookings").where("equipment", "==", equipment)
-                if equipment in SLOT_EQUIPMENT:
-                    q = q.where("slot", "==", slot)
-
-                conflicts = []
-                for existing in q.stream():
-                    d = existing.to_dict()
-                    try:
-                        ex_start = _parse_datetime_12h(datetime.strptime(d.get("start_date"), "%Y-%m-%d"), d.get("start_time"))
-                        ex_end = _parse_datetime_12h(datetime.strptime(d.get("end_date"), "%Y-%m-%d"), d.get("end_time"))
+                        request_code(login_email, signup=signup)
+                        st.success('If eligible, a one-time code has been sent to your email.')
+                    except ValueError as e:
+                        st.error(str(e))
                     except Exception:
-                        continue
-                    if not (e_dt <= ex_start or s_dt >= ex_end):
-                        conflicts.append(d)
-
-                if conflicts:
-                    st.error(f"❌ {equipment} {f'({slot}) ' if slot else ''}is already booked during that period.")
-                else:
-                    booking_data = {
-                        "name": name.strip(),
-                        "email": st.session_state.user_email,
-                        "lab": lab_for_booking.strip(),
-                        "equipment": equipment,
-                        "start_date": s_dt.strftime("%Y-%m-%d"),
-                        "start_time": s_dt.strftime("%I:%M %p"),
-                        "end_date": e_dt.strftime("%Y-%m-%d"),
-                        "end_time": e_dt.strftime("%I:%M %p"),
-                        "slot": slot if equipment in SLOT_EQUIPMENT else None,
-                        "timestamp": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    db.collection("bookings").document(str(uuid.uuid4())).set(booking_data)
-                    st.success(f"✅ Booking confirmed for **{equipment}**")
-
-    # -------- Upcoming Bookings --------
-    with st.expander("📋 Upcoming Bookings", expanded=False):
-        # Non-admins default to their lab only; admin can toggle "All labs"
-        show_all_labs = False
-        if st.session_state.user_email == ADMIN_EMAIL:
-            show_all_labs = st.checkbox("Show all labs", value=True)
-        my_lab_only = not show_all_labs
-
-        filter_equipment = st.selectbox("Filter by Equipment", ["All"] + EQUIPMENT_LIST)
-        use_date_filter = st.checkbox("Filter by a specific date")
-        filter_date = st.date_input("Choose date", value=date_cls.today()) if use_date_filter else None
-
-        rows = []
-        try:
-            bookings_ref = db.collection("bookings").order_by("timestamp", direction=firestore.Query.DESCENDING)
-            for bk in bookings_ref.stream():
-                d = bk.to_dict()
-                # lab filter
-                if my_lab_only and (d.get("lab", "") != (st.session_state.lab_name or "")):
-                    continue
-                # equipment filter
-                if filter_equipment != "All" and d.get("equipment") != filter_equipment:
-                    continue
-                # date filter
-                if filter_date and d.get("start_date") != filter_date.strftime("%Y-%m-%d"):
-                    continue
-
-                rows.append([
-                    d.get("name", ""),
-                    d.get("lab", ""),
-                    d.get("equipment", ""),
-                    d.get("slot", "") if d.get("equipment") in SLOT_EQUIPMENT else "",
-                    d.get("start_date", ""),
-                    d.get("start_time", ""),
-                    d.get("end_date", ""),
-                    d.get("end_time", "")
-                ])
-        except Exception as e:
-            st.error(f"Error loading bookings: {e}")
-
-        if rows:
-            df = pd.DataFrame(rows, columns=["Name", "Lab", "Equipment", "Slot", "Start Date", "Start Time", "End Date", "End Time"])
-            st.table(df)
+                        log.exception('Email delivery failed'); st.error('Could not send email. Contact your administrator.')
         else:
-            st.info("No bookings match your filters.")
-
-    # -------- Calendar --------
-    with st.expander("📅 Equipment-Specific Calendar", expanded=False):
-        equipment_for_calendar = st.selectbox("Select Equipment to View", EQUIPMENT_LIST)
-        try:
-            bookings_ref = db.collection("bookings").where("equipment", "==", equipment_for_calendar)
-            events = []
-            for b in bookings_ref.stream():
-                d = b.to_dict()
-
-                # Only show same-lab events for non-admins
-                if st.session_state.user_email != ADMIN_EMAIL:
-                    if d.get("lab", "") != (st.session_state.lab_name or ""):
-                        continue
-
-                if not d.get("start_date") or not d.get("end_date"):
-                    continue
+            st.info('Ask your administrator for a private activation or reset code. Email delivery is not configured.')
+        with st.form('activate'):
+            activation_email = st.text_input('Account email', value=login_email)
+            code = st.text_input('One-time code', type='password')
+            password = st.text_input('New password (at least 12 characters)', type='password')
+            confirm = st.text_input('Confirm new password', type='password')
+            if st.form_submit_button('Activate / Reset password'):
                 try:
-                    start = datetime.strptime(d["start_date"], "%Y-%m-%d")
-                    end = datetime.strptime(d["end_date"], "%Y-%m-%d")
-                except Exception:
-                    continue
-
-                title = f"{d['equipment']} ({d.get('name','')})"
-                slot_text = f" – {d['slot']}" if d.get("slot") else ""
-                events.append({
-                    "title": title + slot_text,
-                    "start": start.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "end": end.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "allDay": False,
-                    "backgroundColor": "#1E90FF",
-                    "borderColor": "#1E90FF",
-                })
-
-            if events:
-                calendar(events, options={"initialView": "dayGridMonth", "height": "600px"})
-            else:
-                st.info("No bookings yet.")
-        except Exception as e:
-            st.error(f"Error loading calendar: {e}")
-
-# =============================
-# Analytics (Admin only)
-# =============================
-if st.session_state.user_email == ADMIN_EMAIL:
-    with st.expander("📊 Analytics Dashboard (Admin)", expanded=False):
-        try:
-            snapshots = list(db.collection("bookings").stream())
-            if not snapshots:
-                st.info("No bookings yet.")
-            else:
-                rows = []
-                equipment_usage = {}
-                hourly_usage = {}
-
-                for doc in snapshots:
-                    d = doc.to_dict()
-                    rows.append({
-                        "DocID": doc.id,
-                        "User": d.get("name", ""),
-                        "Email": d.get("email", ""),
-                        "Lab": d.get("lab", ""),
-                        "Equipment": d.get("equipment", ""),
-                        "Slot": d.get("slot", "—"),
-                        "Start Date": d.get("start_date", ""),
-                        "Start Time": d.get("start_time", ""),
-                        "End Date": d.get("end_date", ""),
-                        "End Time": d.get("end_time", "")
-                    })
-
-                    eq = d.get("equipment", "Unknown")
-                    equipment_usage[eq] = equipment_usage.get(eq, 0) + 1
-
-                    if d.get("start_time"):
-                        hour = d["start_time"].split(":")[0]
-                        hourly_usage[hour] = hourly_usage.get(hour, 0) + 1
-
-                df = pd.DataFrame(rows)
-
-                # Filters
-                labs = ["All"] + sorted([x for x in df["Lab"].dropna().unique()])
-                selected_lab = st.selectbox("Filter by Lab", labs)
-                if selected_lab != "All":
-                    filtered_df = df[df["Lab"] == selected_lab].copy()
-                else:
-                    filtered_df = df.copy()
-
-                # CSV export
-                if not filtered_df.empty:
-                    csv_buffer = io.StringIO()
-                    filtered_df.to_csv(csv_buffer, index=False)
-                    st.download_button(
-                        "⬇️ Download Bookings (filtered CSV)",
-                        csv_buffer.getvalue(),
-                        "bookings_filtered.csv",
-                        mime="text/csv"
-                    )
-
-                st.metric("Total Bookings", len(filtered_df))
-
-                if equipment_usage:
-                    st.markdown("### Most Used Equipment (Chart)")
-                    eq_df = (
-                        filtered_df["Equipment"]
-                        .value_counts()
-                        .rename_axis("Equipment")
-                        .rename("Bookings")
-                        .reset_index()
-                    )
-                    if not eq_df.empty:
-                        st.bar_chart(eq_df.set_index("Equipment"))
-
-                if hourly_usage:
-                    st.markdown("### Peak Booking Hours (Chart)")
-                    hr_df = (
-                        filtered_df["Start Time"]
-                        .str.extract(r"^(\d{1,2})")[0]
-                        .value_counts()
-                        .rename_axis("Hour")
-                        .rename("Bookings")
-                        .sort_index()
-                    )
-                    if not hr_df.empty:
-                        st.bar_chart(hr_df)
-
-                # Drill-down + delete
-                st.markdown("### Equipment Usage Details")
-                if "detail_eq" not in st.session_state:
-                    st.session_state["detail_eq"] = None
-
-                for eq in sorted(filtered_df["Equipment"].dropna().unique()):
-                    eq_count = len(filtered_df[filtered_df["Equipment"] == eq])
-                    col1, col2 = st.columns([3, 1])
-                    col1.write(f"**{eq}:** {eq_count} bookings")
-                    if col2.button("Details", key=f"{eq}_details"):
-                        st.session_state["detail_eq"] = eq
-
-                detail_eq = st.session_state.get("detail_eq")
-                if detail_eq:
-                    st.markdown(f"#### Details for {detail_eq}")
-                    detail_rows = filtered_df[filtered_df["Equipment"] == detail_eq].copy()
-                    if detail_rows.empty:
-                        st.info(f"No valid bookings for {detail_eq}.")
+                    if password != confirm:
+                        st.error('Passwords do not match.')
+                    elif redeem_code(activation_email, code, password):
+                        st.success('Password saved. Sign in above.')
                     else:
-                        for row in detail_rows.itertuples(index=False):
-                            c1, c2, c3, c4, c5, c6 = st.columns([2.4, 2, 0.5, 2, 1.5, 1])
-                            c1.write(f"{getattr(row, 'User', '')} — {getattr(row, 'Lab', '')}")
-                            c2.write(f"{getattr(row, 'Start Date', '')} {getattr(row, 'Start Time', '')}")
-                            c3.write("→")
-                            c4.write(f"{getattr(row, 'End Date', '')} {getattr(row, 'End Time', '')}")
-                            slot_val = getattr(row, "Slot", "—")
-                            show_slot = (detail_eq in SLOT_EQUIPMENT) and pd.notna(slot_val) and str(slot_val).strip()
-                            c5.write(slot_val if show_slot else "—")
+                        st.error('Invalid or expired code, or too many attempts.')
+                except ValueError as e:
+                    st.error(str(e))
+                except Exception:
+                    log.exception('Activation failed'); st.error('Could not activate account.')
 
-                            doc_id = getattr(row, "DocID", None)
-                            if doc_id:
-                                if c6.button("❌ Delete", key=f"delete_{doc_id}"):
-                                    try:
-                                        db.collection("bookings").document(doc_id).delete()
-                                        st.success(f"✅ Deleted booking for {getattr(row, 'User', '')}.")
-                                        safe_rerun()
-                                    except Exception as e:
-                                        st.error(f"Delete failed: {e}")
-                            else:
-                                c6.write("—")
+if user:
+    with st.expander('📅 Book Equipment', expanded=True):
+        # Date/equipment selectors are intentionally outside the submit form so that
+        # availability updates immediately on selection changes.
+        equipment = st.selectbox('Select Equipment', EQUIPMENT_LIST)
+        name = st.text_input('Your Name')
+        st.text_input('Your Lab', value=user['lab'], disabled=True)
+        start_date = st.date_input('Start Date', value=lab_today())
+        start_time_str = st.text_input('Start Time (12hr)', placeholder='e.g. 09:00 AM')
+        end_date = st.date_input('End Date', value=lab_today())
+        end_time_str = st.text_input('End Time (12hr)', placeholder='e.g. 02:30 PM')
+        start = end = None
+        try:
+            start, end = parse_time(start_date,start_time_str), parse_time(end_date,end_time_str)
+        except ValueError:
+            pass
+        valid = bool(start and end and start < end)
+        available = []
+        if valid:
+            try:
+                available = available_slots(equipment,start,end)
+            except Exception:
+                log.exception('Availability query failed'); st.error('Could not load availability.')
+        else:
+            st.info('Enter valid start and end dates/times to see availability.')
+        slot = ''
+        if equipment in SLOTS:
+            st.markdown('**IncuCyte Tray — availability**' if equipment == 'IncuCyte' else '**Fume Hood — choose a hood**')
+            groups = INCUCYTE_SLOTS if equipment == 'IncuCyte' else [SLOTS[equipment]]
+            for group in groups:
+                for col, choice in zip(st.columns(2),group):
+                    status = '🟢 Available' if choice in available else ('🔒 Booked' if valid else '—')
+                    col.markdown(f'**{choice}** — {status}')
+            slot = st.radio('Choose an available slot', available, index=None, key=f'slot_{equipment}') if available else None
+        elif valid and not available:
+            st.warning('Equipment is not available for this period.')
+        if st.button('✅ Submit Booking', disabled=not(valid and available and slot is not None)):
+            try:
+                add_booking(user,name,equipment,slot,start,end)
+                st.success(f'✅ Booking confirmed for **{equipment}**')
+            except psycopg.errors.ExclusionViolation:
+                st.error('This equipment or slot was just booked during the selected period. Choose another time.')
+            except ValueError as e:
+                st.error(str(e))
+            except Exception:
+                log.exception('Booking failed'); st.error('Booking could not be saved. Please try again.')
 
-                # Optional: Slot/Hood usage chart for a selected equipment
-                if detail_eq in SLOT_EQUIPMENT:
-                    st.markdown(f"##### {detail_eq} Slot / Hood Usage")
-                    slot_counts = (
-                        filtered_df[filtered_df["Equipment"] == detail_eq]["Slot"]
-                        .replace("", "—")
-                        .value_counts()
-                        .rename_axis("Slot")
-                        .rename("Bookings")
-                    )
-                    if not slot_counts.empty:
-                        st.bar_chart(slot_counts)
+    def frame(rows):
+        return pd.DataFrame([{'DocID': r['id'], 'User': r['name'], 'Email': r['email'], 'Lab': r['lab'], 'Equipment': r['equipment'], 'Slot': r['slot'],
+             'Start Date': r['starts_at'].strftime('%Y-%m-%d'), 'Start Time': r['starts_at'].strftime('%I:%M %p'),
+             'End Date': r['ends_at'].strftime('%Y-%m-%d'), 'End Time': r['ends_at'].strftime('%I:%M %p'),
+             'Start Hour': r['starts_at'].strftime('%H')} for r in rows])
 
-        except Exception as e:
-            st.error(f"Error loading analytics: {e}")
+    with st.expander('📋 Upcoming Bookings', expanded=False):
+        all_labs = st.checkbox('Show all labs', value=True) if user['role']=='admin' else False
+        filter_equipment = st.selectbox('Filter by Equipment', ['All']+EQUIPMENT_LIST)
+        filter_date = st.date_input('Choose date', value=lab_today()) if st.checkbox('Filter by a specific date') else None
+        try:
+            rows = list_bookings(user, filter_equipment, filter_date, all_labs)
+            if rows:
+                st.table(frame(rows)[['User','Lab','Equipment','Slot','Start Date','Start Time','End Date','End Time']].rename(columns={'User':'Name'}))
+            else:
+                st.info('No bookings match your filters.')
+        except Exception:
+            log.exception('Booking list failed'); st.error('Could not load bookings.')
 
-else:
-    if st.session_state.user_email:
-        st.info("🔒 Analytics is restricted to admin users.")
+    with st.expander('📅 Equipment-Specific Calendar', expanded=False):
+        eq = st.selectbox('Select Equipment to View', EQUIPMENT_LIST)
+        try:
+            rows = list_bookings(user,eq,all_labs=True)
+            events = [{'id':r['id'], 'title': f"{r['equipment']} ({r['name']})" + (f" – {r['slot']}" if r['slot'] else ''),
+                       'start':r['starts_at'].isoformat(), 'end':r['ends_at'].isoformat(), 'allDay':False,
+                       'backgroundColor':'#1E90FF','borderColor':'#1E90FF'} for r in rows]
+            if events:
+                calendar(events, options={'initialView':'dayGridMonth','height':'600px'}, key='equipment_calendar')
+            else:
+                st.info('No bookings yet.')
+        except Exception:
+            log.exception('Calendar failed'); st.error('Could not load calendar.')
+
+    if user['role'] == 'admin':
+        with st.expander('📊 Analytics Dashboard (Admin)', expanded=False):
+            try:
+                rows = list_bookings(user,all_labs=True)
+                df = frame(rows)
+                if df.empty:
+                    st.info('No bookings yet.')
+                else:
+                    selected_lab = st.selectbox('Filter by Lab',['All']+sorted(df['Lab'].unique()))
+                    if selected_lab != 'All':
+                        df = df[df['Lab']==selected_lab].copy()
+                    st.download_button('⬇️ Download Bookings (filtered CSV)',df.drop(columns=['Start Hour']).to_csv(index=False),'bookings_filtered.csv','text/csv')
+                    st.metric('Total Bookings',len(df))
+                    st.markdown('### Most Used Equipment (Chart)')
+                    st.bar_chart(df['Equipment'].value_counts().rename('Bookings'))
+                    st.markdown('### Peak Booking Hours (Chart)')
+                    st.bar_chart(df['Start Hour'].value_counts().sort_index().rename('Bookings'))
+                    st.markdown('### Equipment Usage Details')
+                    detail_eq = st.selectbox('Equipment details',['—']+sorted(df['Equipment'].unique()))
+                    if detail_eq != '—':
+                        details = df[df['Equipment']==detail_eq]
+                        for record in details.to_dict('records'):
+                            c1,c2,c3 = st.columns([3,3,1])
+                            c1.write(f"{record['User']} — {record['Lab']}")
+                            c2.write(f"{record['Start Date']} {record['Start Time']} → {record['End Date']} {record['End Time']} ({record['Slot'] or '—'})")
+                            if c3.button('Delete',key='del_'+record['DocID']):
+                                st.session_state.pending_delete = record['DocID']
+                        pending = st.session_state.get('pending_delete')
+                        if pending and pending in details['DocID'].values:
+                            st.warning('Confirm permanent deletion of the selected booking.')
+                            if st.button('Confirm deletion'):
+                                if delete_booking(user,pending):
+                                    st.session_state.pop('pending_delete',None); st.rerun()
+                            if st.button('Cancel deletion'):
+                                st.session_state.pop('pending_delete',None); st.rerun()
+                        if detail_eq in SLOTS:
+                            st.markdown('##### Slot / Hood Usage')
+                            st.bar_chart(details['Slot'].value_counts().rename('Bookings'))
+            except Exception:
+                log.exception('Analytics failed'); st.error('Could not load analytics.')
     else:
-        st.info("🔒 You must log in with your lab email to access bookings and analytics.")
+        st.info('🔒 Analytics is restricted to admin users.')
+else:
+    st.info('🔒 You must log in to access bookings and analytics.')
 
-# =============================
-# Footer
-# =============================
-st.markdown("---")
-st.markdown(
-    "<div style='text-align:center; opacity:0.8;'>Powered by <b>TOBI HealthOps AI</b></div>",
-    unsafe_allow_html=True,
-)
+st.markdown('---')
+st.markdown("<div style='text-align:center; opacity:0.8;'>Powered by <b>TOBI HealthOps AI</b></div>",unsafe_allow_html=True)

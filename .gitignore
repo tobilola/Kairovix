@@ -1,5 +1,11 @@
 venv/
+.venv/
 __pycache__/
-firebase_credentials.json
 *.pyc
-
+.env
+.streamlit/secrets.toml
+firebase_credentials.json
+*service-account*.json
+firebase-backup*.json
+migration-report*.json
+.pytest_cache/

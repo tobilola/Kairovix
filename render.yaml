@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: kairovix
+    runtime: python
+    plan: starter
+    region: ohio
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -c "from database import init_db; init_db()" && streamlit run app.py --server.address=0.0.0.0 --server.port=$PORT --server.headless=true
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.11
+      - key: LAB_TIMEZONE
+        value: America/New_York
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kairovix-db
+          property: connectionString
+      - key: ADMIN_EMAIL
+        sync: false
+
+databases:
+  - name: kairovix-db
+    databaseName: kairovix
+    user: kairovix_user
+    region: ohio
+    plan: 0.1c-256mb
+    diskSizeGB: 1
+    postgresMajorVersion: "17"
+    ipAllowList: []
