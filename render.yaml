@@ -1,15 +1,18 @@
+
 services:
   - type: web
     name: kairovix
     runtime: python
+    branch: render-postgres
     plan: starter
     region: ohio
+    autoDeployTrigger: off
     buildCommand: pip install -r requirements.txt
     startCommand: python -c "from database import init_db; init_db()" && streamlit run app.py --server.address=0.0.0.0 --server.port=$PORT --server.headless=true
     healthCheckPath: /_stcore/health
     envVars:
       - key: PYTHON_VERSION
-        value: 3.12.11
+        value: "3.12.11"
       - key: LAB_TIMEZONE
         value: America/New_York
       - key: DATABASE_URL
@@ -17,6 +20,14 @@ services:
           name: kairovix-db
           property: connectionString
       - key: ADMIN_EMAIL
+        sync: false
+      - key: FIREBASE_SCRYPT_SIGNER_KEY
+        sync: false
+      - key: FIREBASE_SCRYPT_SALT_SEPARATOR
+        sync: false
+      - key: FIREBASE_SCRYPT_ROUNDS
+        sync: false
+      - key: FIREBASE_SCRYPT_MEM_COST
         sync: false
 
 databases:
