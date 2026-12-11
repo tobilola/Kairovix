@@ -1,187 +1,138 @@
-"""Kairovix Firestore database layer.
-
-Uses separate collections for the new deployment. Naive datetime values
-are treated as UTC and booking timestamps are returned as naive UTC.
-The caller must authenticate the user before calling these functions.
-"""
-
-from datetime import date, datetime, timezone
-import hashlib
+"""Kairovix PostgreSQL database layer; booking timestamps are lab-local wall time."""
+import os
 import uuid
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from google.cloud import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
+import psycopg
+from psycopg.rows import dict_row
 
-from firebase_config import db
-from settings import SLOTS
-
-USERS = "kairovix_users"
-BOOKINGS = "kairovix_bookings"
-LOCKS = "kairovix_booking_locks"
+from settings import EQUIPMENT_LIST, SLOTS, normalize_email
 
 
 def connect():
-    """Return the Firestore client (not a SQL connection)."""
-    return db
+    url = os.getenv('DATABASE_URL')
+    if not url:
+        raise RuntimeError('Set DATABASE_URL in the hosting environment.')
+    return psycopg.connect(url, row_factory=dict_row, connect_timeout=10)
 
 
 def init_db():
-    """Check that Firestore is reachable. Collections are created on writes."""
-    list(db.collection(USERS).limit(1).stream())
-    list(db.collection(BOOKINGS).limit(1).stream())
+    schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
+    with connect() as conn:
+        conn.execute('SELECT pg_advisory_xact_lock(73489104)')
+        conn.execute(schema, prepare=False)
 
 
-def _user_ref(email):
-    # Email is a lookup field; hashing avoids invalid document path characters.
-    key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
-    return db.collection(USERS).document(key)
-
-
-def _profile(email, transaction=None):
-    snapshot = _user_ref(email).get(transaction=transaction)
-    if not snapshot.exists:
-        return None
-    data = snapshot.to_dict()
-    return {
-        "email": email.strip().lower(),
-        "lab": data.get("lab", "Unassigned"),
-        "role": data.get("role", "user"),
-        "disabled": data.get("disabled", False) is not False,
-        "session_version": data.get("session_version", 0),
-        "active": data.get("active") is True,
-    }
+def _profile(conn, email, lock=False):
+    sql = '''SELECT email, lab, role, disabled, session_version,
+                    (password_hash IS NOT NULL AND password_hash <> '') AS active
+             FROM users WHERE email = %s'''
+    if lock:
+        sql += ' FOR UPDATE'
+    return conn.execute(sql, (normalize_email(email),)).fetchone()
 
 
 def get_user(email):
-    return _profile(email)
+    if not email:
+        return None
+    with connect() as conn:
+        return _profile(conn, email)
 
 
-def _active_user(user, transaction=None):
-    # The app must supply the email of a verified, signed-in user.
-    profile = _profile(user["email"], transaction)
-    if not profile or profile["disabled"] or not profile["active"]:
-        raise ValueError("Account not active.")
-    if ("session_version" in user and
-            user["session_version"] != profile["session_version"]):
-        raise ValueError("Session expired. Please sign in again.")
+def _active_user(conn, user, lock=False):
+    if not user or not user.get('email'):
+        raise ValueError('Sign in first.')
+    profile = _profile(conn, user['email'], lock)
+    if (not profile or profile['disabled'] or not profile['active'] or
+            user.get('session_version') != profile['session_version']):
+        raise ValueError('Account inactive or session expired. Please sign in again.')
     return profile
 
 
-def _utc(value):
+def _local(value):
     if not isinstance(value, datetime):
-        raise ValueError("Booking times must be datetime values.")
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        raise ValueError('Booking times must be datetime values.')
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        value = value.astimezone(ZoneInfo(os.getenv('LAB_TIMEZONE', 'America/New_York'))).replace(tzinfo=None)
+    return value
 
 
-def _equipment_query(equipment):
-    return db.collection(BOOKINGS).where(
-        filter=FieldFilter("equipment", "==", equipment)
-    )
-
-
-def _overlap(row, start, end):
-    return _utc(row["starts_at"]) < end and _utc(row["ends_at"]) > start
+def _period(equipment, start, end):
+    if equipment not in EQUIPMENT_LIST:
+        raise ValueError('Unknown equipment.')
+    start, end = _local(start), _local(end)
+    if start >= end:
+        raise ValueError('Enter a valid booking period.')
+    return start, end
 
 
 def available_slots(equipment, start, end):
-    start, end = _utc(start), _utc(end)
-    if start >= end:
-        raise ValueError("Enter a valid booking period.")
-    used = set()
-    for snapshot in _equipment_query(equipment).stream():
-        row = snapshot.to_dict()
-        if _overlap(row, start, end):
-            used.add(row["slot"])
-    return [slot for slot in SLOTS.get(equipment, [""]) if slot not in used]
+    start, end = _period(equipment, start, end)
+    with connect() as conn:
+        rows = conn.execute('''SELECT DISTINCT slot FROM bookings
+            WHERE equipment = %s AND starts_at < %s AND ends_at > %s''',
+            (equipment, end, start)).fetchall()
+    used = {row['slot'] for row in rows}
+    return [slot for slot in SLOTS.get(equipment, ['']) if slot not in used]
 
 
 def add_booking(user, name, equipment, slot, start, end):
-    start, end = _utc(start), _utc(end)
-    if (not name.strip() or start >= end or
-            slot not in SLOTS.get(equipment, [""])):
-        raise ValueError("Enter a name, valid booking period and equipment slot.")
-
+    start, end = _period(equipment, start, end)
+    if not isinstance(name, str) or not name.strip() or slot not in SLOTS.get(equipment, ['']):
+        raise ValueError('Enter a name and valid equipment slot.')
     booking_id = str(uuid.uuid4())
-    booking_ref = db.collection(BOOKINGS).document(booking_id)
-    lock_id = hashlib.sha256(equipment.encode("utf-8")).hexdigest()
-    lock_ref = db.collection(LOCKS).document(lock_id)
-
-    @firestore.transactional
-    def reserve(transaction):
-        profile = _active_user(user, transaction)
-        # All booking writers for this equipment must use this same lock.
-        # Read the lock and existing bookings before performing any writes.
-        lock_ref.get(transaction=transaction)
-        for snapshot in _equipment_query(equipment).stream(transaction=transaction):
-            row = snapshot.to_dict()
-            if row["slot"] == slot and _overlap(row, start, end):
-                raise ValueError("This equipment slot is already booked for that period.")
-
-        transaction.set(lock_ref, {"updated_at": firestore.SERVER_TIMESTAMP})
-        transaction.create(booking_ref, {
-            "id": booking_id,
-            "name": name.strip(),
-            "email": profile["email"],
-            "lab": profile["lab"],
-            "equipment": equipment,
-            "slot": slot,
-            "starts_at": start,
-            "ends_at": end,
-        })
-
-    reserve(db.transaction())
+    with connect() as conn:
+        profile = _active_user(conn, user, lock=True)
+        # The schema's exclusion constraint atomically prevents overlapping bookings.
+        conn.execute('''INSERT INTO bookings
+            (id, name, email, lab, equipment, slot, starts_at, ends_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)''',
+            (booking_id, name.strip(), profile['email'], profile['lab'],
+             equipment, slot, start, end))
+    return booking_id
 
 
 def list_bookings(user, equipment=None, day=None, all_labs=False):
-    profile = _active_user(user)
-    query = db.collection(BOOKINGS)
-    if not (profile["role"] == "admin" and all_labs):
-        if profile["lab"] == "Unassigned":
-            query = query.where(filter=FieldFilter("email", "==", profile["email"]))
-        else:
-            query = query.where(filter=FieldFilter("lab", "==", profile["lab"]))
-    elif equipment and equipment != "All":
-        query = _equipment_query(equipment)
-
-    if isinstance(day, datetime):
-        day = day.date()
-    elif isinstance(day, str):
-        day = date.fromisoformat(day)
-
-    rows = []
-    for snapshot in query.stream():
-        row = snapshot.to_dict()
-        if equipment and equipment != "All" and row["equipment"] != equipment:
-            continue
-        start = _utc(row["starts_at"])
-        if day and start.date() != day:
-            continue
-        row["id"] = snapshot.id
-        row["starts_at"] = start.replace(tzinfo=None)
-        row["ends_at"] = _utc(row["ends_at"]).replace(tzinfo=None)
-        rows.append(row)
-
-    rows.sort(key=lambda row: row["id"])
-    rows.sort(key=lambda row: row["starts_at"], reverse=True)
-    return rows
+    with connect() as conn:
+        profile = _active_user(conn, user, lock=True)
+        filters, params = [], []
+        if not (profile['role'] == 'admin' and all_labs):
+            if profile['lab'] == 'Unassigned':
+                filters.append('email = %s')
+                params.append(profile['email'])
+            else:
+                filters.append('lab = %s')
+                params.append(profile['lab'])
+        if equipment and equipment != 'All':
+            if equipment not in EQUIPMENT_LIST:
+                raise ValueError('Unknown equipment.')
+            filters.append('equipment = %s')
+            params.append(equipment)
+        if day is not None:
+            if isinstance(day, datetime):
+                day = _local(day).date()
+            elif isinstance(day, str):
+                day = date.fromisoformat(day)
+            if not isinstance(day, date):
+                raise ValueError('Invalid booking date.')
+            filters.append('starts_at < %s AND ends_at > %s')
+            params.extend((datetime.combine(day + timedelta(days=1), datetime.min.time()),
+                           datetime.combine(day, datetime.min.time())))
+        sql = 'SELECT id, name, email, lab, equipment, slot, starts_at, ends_at FROM bookings'
+        if filters:
+            sql += ' WHERE ' + ' AND '.join(filters)
+        sql += ' ORDER BY starts_at DESC, id'
+        return conn.execute(sql, params).fetchall()
 
 
 def delete_booking(user, booking_id):
-    booking_ref = db.collection(BOOKINGS).document(str(booking_id))
-
-    @firestore.transactional
-    def remove(transaction):
+    with connect() as conn:
         try:
-            profile = _active_user(user, transaction)
+            profile = _active_user(conn, user, lock=True)
         except ValueError:
             return False
-        if profile["role"] != "admin":
+        if profile['role'] != 'admin':
             return False
-        if not booking_ref.get(transaction=transaction).exists:
-            return False
-        transaction.delete(booking_ref)
-        return True
-
-    return remove(db.transaction())
+        return conn.execute('DELETE FROM bookings WHERE id = %s', (str(booking_id),)).rowcount == 1
