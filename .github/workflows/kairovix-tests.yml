@@ -1,0 +1,41 @@
+
+name: Kairovix tests
+
+on:
+  push:
+    branches: [render-postgres]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: kairovix_test
+          POSTGRES_PASSWORD: disposable-test-only
+          POSTGRES_DB: kairovix_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd 'pg_isready -U kairovix_test -d kairovix_test'
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      TEST_DATABASE_URL: postgresql://kairovix_test:disposable-test-only@127.0.0.1:5432/kairovix_test
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q .
+      - run: python -m unittest discover -s tests -v
