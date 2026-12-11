@@ -1,11 +1,36 @@
+
 venv/
 .venv/
 __pycache__/
 *.pyc
-.env
-.streamlit/secrets.toml
-firebase_credentials.json
-*service-account*.json
-firebase-backup*.json
-migration-report*.json
 .pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Firebase credentials
+firebase_credentials.json
+firebase_hash_config.json
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+*credentials*.json
+
+# Private migration data
+firebase-backup*.json
+firebase-users*.json
+firebase-export*.json
+migration-report*.json
+backups/
+exports/
+secrets/
+
+# Database backups
+*.db
+*.sqlite3
+*.dump
+*.backup
+
