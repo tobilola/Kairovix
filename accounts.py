@@ -1,4 +1,4 @@
-"""Postgres authentication: Argon2id passwords, single-use activation/reset codes."""
+"""Postgres authentication with Firebase SCRYPT compatibility and Argon2id upgrades."""
 import hashlib
 import os
 import secrets
@@ -9,6 +9,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from database import connect
 from settings import infer_lab, normalize_email
+from firebase_passwords import PREFIX, verify_legacy
 
 PH = PasswordHasher()
 DUMMY_HASH = PH.hash(secrets.token_urlsafe(32))
@@ -30,17 +31,31 @@ def _allowed(conn, operation, email, count):
 
 def authenticate(email, password):
     email = normalize_email(email)
-    if len(password) > 1024:
-        return False
+    if not isinstance(password, str) or len(password) > 1024:
+        return None
+    # Commit rate limit updates before expensive password verification.
     with connect() as conn:
         if not _allowed(conn, 'login', email, 8):
-            return False
+            return None
         user = conn.execute('SELECT password_hash, disabled, session_version FROM users WHERE email=%s', (email,)).fetchone()
+    stored = user['password_hash'] if user and not user['disabled'] else None
+    legacy = bool(stored and stored.startswith(PREFIX))
     try:
-        valid = PH.verify(user['password_hash'] if user and user['password_hash'] else DUMMY_HASH, password)
+        valid = verify_legacy(stored, password) if legacy else PH.verify(stored or DUMMY_HASH, password)
     except (VerificationError, InvalidHashError):
         valid = False
-    return user['session_version'] if valid and user and not user['disabled'] and user['password_hash'] else None
+    if not valid or not stored:
+        return None
+    upgraded = PH.hash(password) if legacy or PH.check_needs_rehash(stored) else None
+    # Recheck the account after verification; do not overwrite a concurrent reset.
+    with connect() as conn:
+        current = conn.execute('SELECT password_hash, disabled, session_version FROM users WHERE email=%s FOR UPDATE', (email,)).fetchone()
+        if (not current or current['disabled'] or current['password_hash'] != stored
+                or current['session_version'] != user['session_version']):
+            return None
+        if upgraded:
+            conn.execute('UPDATE users SET password_hash=%s WHERE email=%s', (upgraded, email))
+        return current['session_version']
 
 
 def _new_code(conn, email):
@@ -95,7 +110,6 @@ def redeem_code(email, code, password):
     with connect() as conn:
         if not _allowed(conn, 'redeem', email, 8):
             return False
-        # Lock in the same order as request_code and admin issuance.
         row = conn.execute('SELECT disabled FROM users WHERE email=%s FOR UPDATE', (email,)).fetchone()
         if not row or row['disabled']:
             return False

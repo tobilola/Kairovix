@@ -43,3 +43,10 @@ CREATE TABLE IF NOT EXISTS firebase_booking_archive (
     import_status text NOT NULL,
     imported_at timestamptz NOT NULL DEFAULT now()
 );
+-- Non-password source metadata retained for verification. Legacy password hashes
+-- live only in users.password_hash and are replaced on successful login.
+CREATE TABLE IF NOT EXISTS firebase_user_archive (
+    uid text PRIMARY KEY,
+    original jsonb NOT NULL,
+    imported_at timestamptz NOT NULL DEFAULT now()
+);
